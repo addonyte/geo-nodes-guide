@@ -22,7 +22,7 @@ bl_info = {
 
 import bpy
 import blf
-from bpy.types import Operator, Panel
+from bpy.types import AddonPreferences, Operator, Panel
 import gpu
 from gpu_extras.batch import batch_for_shader
 import time
@@ -45,6 +45,36 @@ class GeoNodesGuideState:
 
 
 # ==============================================================================
+# PREFERENCES
+# ==============================================================================
+
+def on_preference_changed(self, context):
+    """Mark preferences as changed so Blender saves them, like its own settings."""
+    context.preferences.is_dirty = True
+
+
+class GEONODESGUIDE_Preferences(AddonPreferences):
+    """Add-on settings, remembered between Blender sessions."""
+    bl_idname = __package__
+    
+    auto_switch: bpy.props.BoolProperty(
+        name="Auto-Switch to Selected Node",
+        description="While a guide is open, switch it to another node when you select that node. "
+                    "When off, the open guide stays until you close it",
+        default=False,
+        update=on_preference_changed,
+    )
+    
+    def draw(self, context):
+        self.layout.prop(self, "auto_switch")
+
+
+def get_preferences(context):
+    """Get the add-on's preferences."""
+    return context.preferences.addons[__package__].preferences
+
+
+# ==============================================================================
 # HELPER FUNCTIONS
 # ==============================================================================
 
@@ -57,6 +87,19 @@ def get_active_node_tree():
                     if space.tree_type == 'GeometryNodeTree' and space.node_tree:
                         return space.node_tree
     return None
+
+
+def get_selected_node(tree):
+    """Get the node the user has selected, or None if that is unclear.
+    
+    The active node wins. It can be unselected (after clicking empty space) or
+    out of date (box select doesn't change it), so fall back to a single selected node.
+    """
+    active = tree.nodes.active
+    if active and active.select:
+        return active
+    selected = [node for node in tree.nodes if node.select]
+    return selected[0] if len(selected) == 1 else None
 
 
 def get_sidebar_position(context):
@@ -149,6 +192,7 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
     _back_button_rect = None
     _submit_button_rect = None
     _last_hover_time = 0
+    _last_selection = None  # (tree name, node name) last seen by auto-switch
     
     def modal(self, context, event):
         """Main event loop."""
@@ -170,6 +214,9 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
             return {'CANCELLED'}
         
         self._mouse_pos = (event.mouse_region_x, event.mouse_region_y)
+        
+        if event.type == 'TIMER':
+            self.follow_selection(context)
         
         # Handle scroll wheel for tooltip scrolling
         if event.type == 'WHEELUPMOUSE' and self._tooltip_visible:
@@ -193,6 +240,11 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
                     context.area.tag_redraw()
                     return {'RUNNING_MODAL'}
             
+            # Clicking the node that is already selected doesn't change the selection,
+            # but should still bring up its guide. Forget it so auto-switch sees it as new.
+            if self.is_mouse_over_selected_node(context):
+                self._last_selection = None
+            
             # All other clicks pass through - tooltip stays open
             return {'PASS_THROUGH'}
         
@@ -200,7 +252,8 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         if event.type == 'MOUSEMOVE':
             context.area.tag_redraw()
             
-            # If tooltip already visible, don't change it (user must ESC to see new node)
+            # If tooltip already visible, hovering doesn't change it (user must ESC to see
+            # a new node, or select it when auto-switch is on)
             if self._tooltip_visible:
                 # Check if displayed node was deleted by trying to get it fresh
                 if self.get_valid_node(context) is None:
@@ -232,6 +285,51 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
                 self._last_hover_time = 0
         
         return {'PASS_THROUGH'}
+    
+    def follow_selection(self, context):
+        """Switch the open tooltip to a newly selected node, if auto-switch is on."""
+        if not get_preferences(context).auto_switch:
+            # Forget the selection, so that turning auto-switch on shows the selected node
+            self._last_selection = None
+            return
+        
+        tree = context.space_data.edit_tree  # The open group's tree when inside a group
+        if not tree or tree.bl_idname != 'GeometryNodeTree':
+            return
+        
+        node = get_selected_node(tree)
+        if node is None:
+            return
+        
+        selection = (tree.name, node.name)
+        previous = self._last_selection
+        self._last_selection = selection
+        
+        # Entering a group or changing object isn't selecting a node
+        if selection == previous or (previous and previous[0] != tree.name):
+            return
+        
+        if self._tooltip_visible and node != self.get_valid_node(context):
+            self.set_displayed_node(node, context)
+            self._scroll_offset = 0
+            context.area.tag_redraw()
+    
+    def is_mouse_over_selected_node(self, context):
+        """Check if the mouse is over the selected node."""
+        tree = context.space_data.edit_tree
+        node = get_selected_node(tree) if tree else None
+        if node is None:
+            return False
+        
+        # The view works in UI-scaled units: dimensions already are, locations aren't
+        scale = context.preferences.system.ui_scale
+        left, top = node.location_absolute * scale
+        width, height = node.dimensions
+        view2d = context.region.view2d
+        x1, y1 = view2d.view_to_region(left, top - height, clip=False)
+        x2, y2 = view2d.view_to_region(left + width, top, clip=False)
+        mouse_x, mouse_y = self._mouse_pos
+        return x1 <= mouse_x <= x2 and y1 <= mouse_y <= y2
     
     def close_tooltip(self):
         """Close the tooltip but keep addon active."""
@@ -441,7 +539,7 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         
         # Position - below the sidebar panel (account for feedback button)
         x = region.width - box_width - 25  # Align right edge with sidebar
-        y = region.height - 130  # Lower to account for Submit Feedback button
+        y = self.get_tooltip_top(context)
         
         # Set box height to fit content, but cap at available space
         available_height = y - 20
@@ -618,6 +716,10 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         
         return lines
     
+    def get_tooltip_top(self, context):
+        """Top edge of the tooltip: just below the sidebar panel, which grows with UI scale."""
+        return context.region.height - int(155 * context.preferences.system.ui_scale)
+    
     def draw_basic_tooltip(self, context, node_name, bl_idname=""):
         """Draw a simple tooltip for undocumented nodes."""
         region = context.region
@@ -628,7 +730,7 @@ class GEONODESGUIDE_OT_ShowTooltip(Operator):
         
         # Position: same as main tooltip (lower to account for Submit Feedback button)
         x = region.width - box_width - 25  # Align right edge with sidebar
-        y = region.height - 130
+        y = self.get_tooltip_top(context)
         
         if x < 10:
             x = 10
@@ -729,6 +831,8 @@ class GEONODESGUIDE_PT_Panel(Panel):
         else:
             row.operator("geonodesguide.show_tooltip", text="Activate Hover Help", icon='HIDE_ON')
         
+        layout.prop(get_preferences(context), "auto_switch")
+        
         # Submit Feedback button (only show when there's a current node)
         if GeoNodesGuideState.current_node_name:
             layout.separator()
@@ -742,6 +846,7 @@ class GEONODESGUIDE_PT_Panel(Panel):
 # ==============================================================================
 
 classes = (
+    GEONODESGUIDE_Preferences,
     GEONODESGUIDE_OT_SubmitFeedback,
     GEONODESGUIDE_OT_ShowTooltip,
     GEONODESGUIDE_PT_Panel,
