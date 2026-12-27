@@ -42,6 +42,10 @@ Copy the `geo_nodes_guide` folder to your Blender addons directory.
 4. Hover over any node to see documentation
 5. Press `ESC` to dismiss tooltip
 
+### Auto-switch to the selected node (optional)
+
+By default an open guide stays on its node until you dismiss it. Turn on **Auto-Switch to Selected Node** in the same sidebar tab to have the open guide change whenever you select another node. The setting is off by default and is also in the add-on's preferences.
+
 ## Requirements
 
 - Blender 5.0 or newer
